@@ -1,0 +1,216 @@
+# ATML Attendance System — Implementation Plan
+
+## Overview
+
+A **fully custom-trained** face recognition attendance system for classroom use. The faculty takes a photo of the class, the system detects and recognizes all students, marks attendance, and presents an **editable verification table** before saving. Output is a persistent spreadsheet table (rows = students, columns = date + lecture slot).
+
+---
+
+## User Review Required
+
+> [!IMPORTANT]
+> **No pre-trained weights** will be used. We train a **Siamese Network** from scratch on the student dataset. With ≤200 images, this is only feasible via heavy augmentation + contrastive/triplet loss. Face *detection* (not recognition) will still use a classical HOG/cascade detector (OpenCV), since that's a different problem — please confirm this is acceptable.
+
+> [!WARNING]
+> Training a face recognizer from scratch with ~200 images is academically challenging but doable. The more images per person, the better. Ideally 5–20 images per student. **Please confirm your per-student image count.**
+
+> [!CAUTION]
+> Synthetic group photo generation requires individual student photos as input. We composite faces onto background images. Full generative AI (Stable Diffusion) is an option but requires a GPU and is out of scope unless requested.
+
+---
+
+## Architecture
+
+```
+attendance_system/
+├── dataset/
+│   ├── raw/                  # Original photos per student (name_rollno/)
+│   └── augmented/            # Auto-generated augmented images
+├── synthetic/
+│   ├── backgrounds/          # Background classroom images
+│   └── generated_groups/     # Composite group images for training
+├── models/
+│   └── siamese_best.pth      # Saved model weights
+├── attendance/
+│   └── attendance.xlsx       # Running attendance table
+├── src/
+│   ├── augment.py            # Data augmentation pipeline
+│   ├── dataset.py            # Custom PyTorch dataset
+│   ├── model.py              # Siamese CNN architecture
+│   ├── train.py              # Training script
+│   ├── embed.py              # Build face embedding gallery
+│   ├── recognize.py          # Run inference on group photo
+│   ├── synthetic_gen.py      # Composite group photo generator
+│   └── gui.py                # Tkinter verification + attendance UI
+├── requirements.txt
+└── main.py                   # Entry point
+```
+
+---
+
+## Proposed Changes
+
+### Component 1 — Custom Face Recognition Model (Siamese Network)
+
+#### [NEW] `src/model.py`
+- **LightFaceCNN**: A small custom CNN backbone (~6 conv layers + BN + ReLU)
+- **SiameseNetwork**: Takes two face crops, outputs similarity score
+- **TripletNet** variant: Anchor, Positive, Negative triplet loss for better generalization
+- No ImageNet weights, no torchvision pre-trained models
+
+#### [NEW] `src/dataset.py`
+- `FacePairDataset` for Siamese training (genuine/impostor pairs)
+- `FaceTripletDataset` for triplet loss training
+- Automatic face-cropping using OpenCV HOG detector before feeding to model
+
+#### [NEW] `src/train.py`
+- Contrastive loss OR triplet loss training loop
+- Learning rate scheduling + early stopping
+- Saves `models/siamese_best.pth`
+- Plots training curves
+
+---
+
+### Component 2 — Data Augmentation Pipeline
+
+#### [NEW] `src/augment.py`
+Face-specific augmentation strategy:
+| Augmentation | Details |
+|---|---|
+| Horizontal flip | 50% probability |
+| Random rotation | ±15° |
+| Brightness/Contrast | ±30% |
+| Gaussian noise | σ=0.01–0.05 |
+| Random crop + resize | 85–100% of face |
+| Grayscale jitter | 20% probability |
+| Blur | Simulate low-res photos |
+| Perspective warp | Simulate different angles |
+
+Each original image → generates 15–20 augmented variants automatically, so 200 images → ~3,000–4,000 training samples.
+
+---
+
+### Component 3 — Synthetic Group Photo Generator
+
+#### [NEW] `src/synthetic_gen.py`
+- Takes N individual face images
+- Resizes and composites them onto classroom background images
+- Adds realistic variations: different scales, slight rotations, lighting blend
+- Generates labeled group photos for additional training validation
+- **Does NOT use generative AI** — this is geometric/photometric compositing
+
+You supply:
+- Individual student photos (already have)
+- 5–10 background classroom images (you provide, or we use freely licensed ones)
+
+---
+
+### Component 4 — Gallery + Inference Engine
+
+#### [NEW] `src/embed.py`
+- Loads trained Siamese backbone
+- Passes each known student face through backbone to get 128-d embedding vector
+- Saves embedding gallery as `.npy` file (name → embedding)
+
+#### [NEW] `src/recognize.py`
+- Loads group photo
+- Detects all faces using OpenCV HOG face detector
+- Extracts embedding for each detected face
+- Compares against gallery using cosine similarity
+- Thresholds to determine name or "Unknown"
+- Returns `{bounding_box: name}` dict
+
+---
+
+### Component 5 — Verification GUI
+
+#### [NEW] `src/gui.py`
+A Tkinter-based desktop window:
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  ATTENDANCE SYSTEM — Verify & Edit                      │
+├─────────────────────────────────────────────────────────┤
+│  [Group Photo with bounding boxes and names]            │
+├────────────┬────────────┬──────────────────────────────┤
+│ Roll No.   │ Name       │ Status  [Present ▼] [Save]   │
+│ 101        │ Alice      │ ● Present                    │
+│ 102        │ Bob        │ ○ Absent  ← click to toggle  │
+│ 103        │ Unknown    │ ○ Absent                     │
+├────────────┴────────────┴──────────────────────────────┤
+│  [Lecture: L1 ▼]  [Date: 2026-04-17]  [Confirm & Save] │
+└─────────────────────────────────────────────────────────┘
+```
+
+Features:
+- Shows annotated group photo in top panel
+- Editable attendance table (click to toggle Present/Absent)
+- Lecture slot and date selector
+- Saves to persistent Excel spreadsheet
+
+---
+
+### Component 6 — Attendance Table (Output)
+
+#### [NEW] `attendance/attendance.xlsx`
+Running spreadsheet maintained across sessions:
+
+| Roll No. | Name  | 2026-04-17 L1 | 2026-04-17 L2 | 2026-04-18 L1 | ... |
+|----------|-------|---------------|---------------|---------------|-----|
+| 101      | Alice | P             | P             | A             |     |
+| 102      | Bob   | A             | P             | P             |     |
+| 103      | Carol | P             | A             | P             |     |
+
+- P = Present, A = Absent
+- New session appends a new column
+- Managed with `openpyxl`
+
+---
+
+## Tech Stack
+
+| Component | Tool |
+|---|---|
+| Deep Learning | **PyTorch** |
+| Face Detection (only) | OpenCV HOG / Haar cascade |
+| Image Augmentation | `albumentations` |
+| GUI | `Tkinter` + `PIL` |
+| Attendance Table | `openpyxl` + `pandas` |
+| Synthetic Data | OpenCV compositing |
+
+---
+
+## Open Questions
+
+> [!IMPORTANT]
+> **Q1**: How many students are in the class? (Affects model design — classification head vs pure metric learning)
+
+> [!IMPORTANT]
+> **Q2**: How many images per student do you currently have? (e.g., 5 per student = 150 total for 30 students)
+
+> [!IMPORTANT]
+> **Q3**: Do you have a student list (Name + Roll No.)? We need this to map detected faces to roll numbers in the attendance table.
+
+> [!IMPORTANT]
+> **Q4**: Is it acceptable to use OpenCV's HOG/Haar detector for the **detection** step (locating faces in the group photo)? This is not recognition — it only finds bounding boxes. The recognition part (who is this face?) will be 100% our custom trained Siamese network.
+
+> [!IMPORTANT]
+> **Q5**: For the verification GUI — desktop app (Tkinter) is recommended. Do you want this, or a web interface instead?
+
+> [!IMPORTANT]
+> **Q6**: Do you already have classroom background images for synthetic data generation, or should we use freely available ones?
+
+---
+
+## Verification Plan
+
+### Automated Tests
+- Run `python src/train.py` and verify loss decreases
+- Run `python src/embed.py` — gallery builds without errors
+- Run `python src/recognize.py --image test_group.jpg` — outputs names
+- Unit tests for attendance table append logic
+
+### Manual Verification
+- Faculty tests system end-to-end with a real group photo
+- Verifies GUI toggle works correctly
+- Confirms Excel output has correct format
